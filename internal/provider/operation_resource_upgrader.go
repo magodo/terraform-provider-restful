@@ -108,6 +108,7 @@ func (r *OperationResource) UpgradeState(context.Context) map[int64]resource.Sta
 					PollDelete:     pd.PollDelete,
 					OutputAttrs:    pd.OutputAttrs,
 					Output:         pd.Output,
+					Error:          types.ObjectNull(operationErrorAttrTypes),
 				}
 
 				resp.Diagnostics.Append(resp.State.Set(ctx, upgradedStateData)...)

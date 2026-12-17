@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 	"github.com/magodo/terraform-provider-restful/internal/acceptance"
@@ -150,6 +152,80 @@ func TestOperation_CodeServer_HeaderQueryFromBody(t *testing.T) {
 	})
 }
 
+func TestOperation_CodeServer_TolerateError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("result") {
+		case "ok":
+			w.Write([]byte(`{"id": "123"}`))
+		case "json":
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message": "access denied"}`))
+		case "empty":
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	addr := "restful_operation.test"
+	d := newCodeServerOperation(srv.URL)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: acceptance.ProviderFactory(),
+		Steps: []resource.TestStep{
+			{
+				Config: d.tolerateError("json", false),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue(addr, tfjsonpath.New("error"), knownvalue.Null()),
+					},
+				},
+				ExpectError: regexp.MustCompile("Operation API returns 403"),
+			},
+			{
+				Config: d.tolerateError("json", true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectUnknownValue(addr, tfjsonpath.New("error")),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("error").AtMapKey("status_code"), knownvalue.Int64Exact(403)),
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("error").AtMapKey("body").AtMapKey("message"), knownvalue.StringExact("access denied")),
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("output"), knownvalue.Null()),
+				},
+			},
+			{
+				Config: d.tolerateError("json", true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+			},
+			{
+				Config: d.tolerateError("ok", false),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue(addr, tfjsonpath.New("error"), knownvalue.Null()),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("error"), knownvalue.Null()),
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("output").AtMapKey("id"), knownvalue.StringExact("123")),
+				},
+			},
+			{
+				Config: d.tolerateError("empty", true),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("error").AtMapKey("status_code"), knownvalue.Int64Exact(404)),
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("error").AtMapKey("body"), knownvalue.Null()),
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("output"), knownvalue.Null()),
+				},
+			},
+		},
+	})
+}
+
 func (d codeServerOperation) empty() string {
 	return fmt.Sprintf(`
 provider "restful" {
@@ -212,6 +288,23 @@ resource "restful_operation" "test" {
   body = {}
 }
 `, url)
+}
+
+func (d codeServerOperation) tolerateError(header string, tolerate bool) string {
+	return fmt.Sprintf(`
+provider "restful" {
+  base_url = %q
+}
+
+resource "restful_operation" "test" {
+  path   = "items"
+  method = "GET"
+  query = {
+    result = [%q]
+  }
+  tolerate_error = %t
+}
+`, d.url, header, tolerate)
 }
 
 func (d codeServerOperation) headerqueryFromBody(url string) string {

@@ -79,18 +79,27 @@ resource "restful_operation" "register_rp" {
 
 	-> Ensure that if an attribute is set, also these are set: "[<.delete_method]".
 - `query` (Map of Lists of Strings) The query parameters that are applied to each request. This overrides the `query` set in the provider block.
+- `tolerate_error` (Boolean) Whether to tolerate API error response (i.e. non-2xx status code) of the `Create`/`Update` call. If set to `true` and the API returns a non-2xx status code, the error response will be stored in `error` instead of failing the operation. This only applies to the main operation request, not prechecks, polling, or `Delete`. Value defaults to `false`.
 - `use_sensitive_output` (Boolean) Whether to use `sensitive_output` instead of `output`. When true, the response will be stored in `sensitive_output` (which is marked as sensitive). Defaults to `false`.
 
 	~> If the value of this attribute changes, Terraform will destroy and recreate the resource.
 
 ### Read-Only
 
+- `error` (Object) The error response of the operation, which is only populated when `tolerate_error` is `true` and the API returns a non-2xx status code. See [below for nested schema](#nested--error).
 - `id` (String) The ID of the operation.
 
 	~> Once set, the value of this attribute in state will not change.
 - `output` (Dynamic) The response body. If `ephemeral_body` get returned by API, it will be removed from `output`. This is only populated when `use_sensitive_output` is false.
 - `sensitive_output` (Dynamic, Sensitive) The response body (sensitive). If `ephemeral_body` get returned by API, it will be removed from `sensitive_output`. This is only populated when `use_sensitive_output` is true.
 
+<a id="nested--error"></a>
+### Nested Schema for `error`
+
+Read-Only:
+
+- `body` (Dynamic) The body of the error response, decoded as JSON.
+- `status_code` (Int64) The HTTP status code of the error response.
 <a id="nested--poll"></a>
 ### Nested Schema for `poll`
 
