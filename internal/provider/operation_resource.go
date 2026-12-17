@@ -9,10 +9,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/objectvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -65,9 +67,22 @@ type operationResourceData struct {
 	PollDelete     types.Object  `tfsdk:"poll_delete"`
 	OutputAttrs    types.Set     `tfsdk:"output_attrs"`
 
+	TolerateError types.Bool   `tfsdk:"tolerate_error"`
+	Error         types.Object `tfsdk:"error"`
+
 	UseSensitiveOutput types.Bool    `tfsdk:"use_sensitive_output"`
 	Output             types.Dynamic `tfsdk:"output"`
 	SensitiveOutput    types.Dynamic `tfsdk:"sensitive_output"`
+}
+
+type operationErrorData struct {
+	StatusCode types.Int64   `tfsdk:"status_code"`
+	Body       types.Dynamic `tfsdk:"body"`
+}
+
+var operationErrorAttrTypes = map[string]attr.Type{
+	"status_code": types.Int64Type,
+	"body":        types.DynamicType,
 }
 
 func (r *OperationResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -220,6 +235,13 @@ func (r *OperationResource) Schema(ctx context.Context, req resource.SchemaReque
 				Optional:            true,
 				ElementType:         types.StringType,
 			},
+			"tolerate_error": schema.BoolAttribute{
+				Description:         "Whether to tolerate API error response (i.e. non-2xx status code) of the `Create`/`Update` call. If set to `true` and the API returns a non-2xx status code, the error response will be stored in `error` instead of failing the operation. This only applies to the main operation request, not prechecks, polling, or `Delete`.",
+				MarkdownDescription: "Whether to tolerate API error response (i.e. non-2xx status code) of the `Create`/`Update` call. If set to `true` and the API returns a non-2xx status code, the error response will be stored in `error` instead of failing the operation. This only applies to the main operation request, not prechecks, polling, or `Delete`.",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+			},
 			"use_sensitive_output": schema.BoolAttribute{
 				MarkdownDescription: "Whether to use `sensitive_output` instead of `output`. When true, the response will be stored in `sensitive_output` (which is marked as sensitive). Defaults to `false`.",
 				Optional:            true,
@@ -238,6 +260,23 @@ func (r *OperationResource) Schema(ctx context.Context, req resource.SchemaReque
 				MarkdownDescription: "The response body (sensitive). If `ephemeral_body` get returned by API, it will be removed from `sensitive_output`. This is only populated when `use_sensitive_output` is true.",
 				Computed:            true,
 				Sensitive:           true,
+			},
+			"error": schema.SingleNestedAttribute{
+				Description:         "The error response of the operation, which is only populated when `tolerate_error` is `true` and the API returns a non-2xx status code.",
+				MarkdownDescription: "The error response of the operation, which is only populated when `tolerate_error` is `true` and the API returns a non-2xx status code.",
+				Computed:            true,
+				Attributes: map[string]schema.Attribute{
+					"status_code": schema.Int64Attribute{
+						Description:         "The HTTP status code of the error response.",
+						MarkdownDescription: "The HTTP status code of the error response.",
+						Computed:            true,
+					},
+					"body": schema.DynamicAttribute{
+						Description:         "The body of the error response, decoded as JSON.",
+						MarkdownDescription: "The body of the error response, decoded as JSON.",
+						Computed:            true,
+					},
+				},
 			},
 		},
 	}
@@ -274,18 +313,9 @@ func (r *OperationResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		// If the entire plan is null, the resource is planned for destruction.
 		return
 	}
-	if req.State.Raw.IsNull() {
-		// If the entire state is null, the resource is planned for creation.
-		return
-	}
 
 	var plan operationResourceData
 	if diags := req.Plan.Get(ctx, &plan); diags.HasError() {
-		resp.Diagnostics.Append(diags...)
-		return
-	}
-	var config operationResourceData
-	if diags := req.Config.Get(ctx, &config); diags.HasError() {
 		resp.Diagnostics.Append(diags...)
 		return
 	}
@@ -294,16 +324,38 @@ func (r *OperationResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		resp.Plan.Set(ctx, plan)
 	}()
 
-	// Set output as unknown to trigger a plan diff, if ephemral body has changed
-	diff, diags := ephemeral.Diff(ctx, req.Private, config.EphemeralBody)
+	// If tolerate_error is false (or unset), error will always be null.
+	if !plan.TolerateError.IsUnknown() && !plan.TolerateError.ValueBool() {
+		plan.Error = types.ObjectNull(operationErrorAttrTypes)
+	}
+
+	if req.State.Raw.IsNull() {
+		// If the entire state is null, the resource is planned for creation.
+		return
+	}
+
+	var config operationResourceData
+	if diags := req.Config.Get(ctx, &config); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
+	}
+
+	// Set output as unknown to trigger a plan ediff, if ephemral body has changed
+	ediff, diags := ephemeral.Diff(ctx, req.Private, config.EphemeralBody)
 	resp.Diagnostics = append(resp.Diagnostics, diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if diff {
+	if ediff {
 		tflog.Info(ctx, `"ephemeral_body" has changed`)
 		// Mark the appropriate output as unknown based on use_sensitive_output
-		plan.Output = types.DynamicUnknown()
+		if plan.UseSensitiveOutput.ValueBool() {
+			plan.Output = types.DynamicNull()
+			plan.SensitiveOutput = types.DynamicUnknown()
+		} else {
+			plan.Output = types.DynamicUnknown()
+			plan.SensitiveOutput = types.DynamicNull()
+		}
 	}
 }
 
@@ -415,10 +467,53 @@ func (r *OperationResource) createOrUpdate(ctx context.Context, reqConfig tfsdk.
 		return
 	}
 	if !response.IsSuccess() {
-		respDiags.AddError(
-			fmt.Sprintf("Operation API returns %d", response.StatusCode()),
-			string(response.Body()),
-		)
+		if !plan.TolerateError.ValueBool() {
+			respDiags.AddError(
+				fmt.Sprintf("Operation API returns %d", response.StatusCode()),
+				string(response.Body()),
+			)
+			return
+		}
+
+		errBody, err := dynamic.FromJSONImplied(response.Body())
+		if err != nil {
+			respDiags.AddError(
+				"Decoding error body",
+				err.Error(),
+			)
+			return
+		}
+
+		plan.Error, diags = types.ObjectValue(operationErrorAttrTypes, map[string]attr.Value{
+			"status_code": types.Int64Value(int64(response.StatusCode())),
+			"body":        errBody,
+		})
+		respDiags.Append(diags...)
+		if respDiags.HasError() {
+			return
+		}
+
+		if forCreate {
+			plan.ID = plan.Path
+		} else {
+			diags = reqState.GetAttribute(ctx, path.Root("id"), &plan.ID)
+			respDiags.Append(diags...)
+			if respDiags.HasError() {
+				return
+			}
+		}
+
+		plan.Output = types.DynamicNull()
+		plan.SensitiveOutput = types.DynamicNull()
+
+		diags = respState.Set(ctx, plan)
+		respDiags.Append(diags...)
+		if respDiags.HasError() {
+			return
+		}
+
+		diags = ephemeral.Set(ctx, respPrivate, eb)
+		respDiags.Append(diags...)
 		return
 	}
 
@@ -538,6 +633,7 @@ func (r *OperationResource) createOrUpdate(ctx context.Context, reqConfig tfsdk.
 		plan.Output = output
 		plan.SensitiveOutput = types.DynamicNull()
 	}
+	plan.Error = types.ObjectNull(operationErrorAttrTypes)
 
 	diags = respState.Set(ctx, plan)
 	respDiags.Append(diags...)
