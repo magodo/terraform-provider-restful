@@ -11,7 +11,7 @@ require (
 	github.com/hashicorp/terraform-plugin-go v0.31.0
 	github.com/hashicorp/terraform-plugin-testing v1.16.0
 	github.com/magodo/terraform-plugin-framework-docs v0.2.0
-	github.com/magodo/terraform-plugin-framework-helper v0.0.0-20260303024618-7a00fd96c4c9
+	github.com/magodo/terraform-plugin-framework-helper v0.0.0-20261222231926-8da229b493b5
 	github.com/stretchr/testify v1.11.1
 	github.com/tidwall/sjson v1.2.5
 	golang.org/x/oauth2 v0.34.0
