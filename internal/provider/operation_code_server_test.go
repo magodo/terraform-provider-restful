@@ -45,6 +45,37 @@ func TestOperation_CodeServer_Empty(t *testing.T) {
 	})
 }
 
+// https://github.com/magodo/terraform-provider-restful/issues/179
+func TestOperation_CodeServer_EphemeralBodyEmptyResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	addr := "restful_operation.test"
+	d := newCodeServerOperation(srv.URL)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: acceptance.ProviderFactory(),
+		Steps: []resource.TestStep{
+			{
+				Config: d.ephemeralBodyEmptyResponse(),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(addr, tfjsonpath.New("output"), knownvalue.Null()),
+				},
+			},
+			{
+				Config: d.ephemeralBodyEmptyResponse(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+			},
+		},
+	})
+}
+
 func TestOperation_CodeServer_idBuilder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -236,6 +267,30 @@ resource "restful_operation" "test" {
   path = "posts"
   method = "POST"
   body = null
+}
+`, d.url)
+}
+
+func (d codeServerOperation) ephemeralBodyEmptyResponse() string {
+	return fmt.Sprintf(`
+provider "restful" {
+  base_url = %q
+}
+
+variable "secret" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+  default   = "s3cr3t"
+}
+
+resource "restful_operation" "test" {
+  path           = "/revoke"
+  method         = "POST"
+  body           = {}
+  ephemeral_body = {
+    token = var.secret
+  }
 }
 `, d.url)
 }
